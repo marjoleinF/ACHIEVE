@@ -1,0 +1,122 @@
+---
+title: "Part II: GLMM and Spline Trees for Longitudinal Data"
+author: "Marjolein Fokkema"
+output: pdf_document
+---
+
+In principle, all model-specification adjustments of Part I of the workshop (e.g., more complex random-effects specifications, correcting for the effects of predictors of a-priori known relevance) can also be applied in the examples below. 
+
+```{r, warning=FALSE, message=FALSE}
+library("glmertree")
+library("gamtree")
+```
+
+# Example dataset 2: Speech trajectories
+
+We use a dataset from Wieling (2018) on articulatory trajectories. We load and inspect the data as follows:
+
+```{r,eval=FALSE,echo=FALSE}
+load("full.rda")
+full$Speaker <- factor(full$Speaker)
+full$Trial <- factor(full$Trial)
+set.seed(42)
+
+## Generate speaker-level noise
+noise <- rnorm(length(unique(full$Speaker))) 
+names(noise) <- unique(full$Speaker)
+full <- cbind(full, xs = noise[full$Speaker])
+
+## Generate trail-level noise
+noise <- rnorm(length(unique(full$Trial))) 
+names(noise) <- unique(full$Trial)
+full <- cbind(full, xt = noise[full$Trial])
+
+save(full, file = "full2.rda")
+```
+
+```{r}
+load("full2.rda")
+summary(full)
+sapply(full, class)
+```
+
+`Speaker` is an indicator for respondent. `Lang` is an indicator for the native language of the respondent. `Word` is an indicator for the word being pronounced. `Sound` is an indicator for whether the word contains "th" or "t". `Loc` is an indicator for whether the "t" or "th" is at the beginning or end of the word, `Trial` is an indicator for trial, `Time` is a normalized indicator for time. Finally, `Pos` is our response variable of interest: The anterior-posterior position of the a T1 sensor, positioned about 0.5-1 cm behind the tongue tip) during pronounciation.
+
+These data are from a carefully structured experiment, where the predictors of relevance are actually already known. For the sake of illustrating the use of tree methods for detecting relevant predictors and subgroups, we ignore that we already know which are the predictors of relevance. Furthermore, I added two artificial noise variables to the dataset, to illustrate that the methods picks up the 'true' predictors and ignores noise variables. The two noise variables are `xs`, a noise variable that varies at the Speaker level, and `xt`, a noise variable which varies at the Trial level. 
+
+We select only data from trajectories where the words "tent" and "tenth" were pronounced:
+
+```{r}
+words <- c("tent","tenth")
+dat <- droplevels(full[full$Word %in% words,])
+``` 
+
+```{r, echo=FALSE, eval=FALSE}
+rowSums(table(full$Trial, full$Speaker) != 0) ## Trials are not unique by speaker!
+rowSums(table(full$Trial, full$Word) != 0) ## Trial are not unique by word!
+```
+
+We can inspect the dataset, for example, by creating a scatter plot, with the word represented by color:
+
+```{r, fig.width=4, fig.height=4}
+plot(dat$Time, dat$Pos, cex = .25, xlab = "Time", ylab = "T1 Position", 
+     col = dat$Word, cex.lab = .7, cex.axis = .7)
+```
+
+
+
+
+# Fitting trees for linear trajectories
+
+Following Wieling (2018), who first fitted linear models, we also start with subgroup detection in a linear model. Although the scatterplot above already suggests that a non-linear approach should probably be preferred. We still fit linear trajectories here, in order to illustrate how GLMM trees can be used for modeling linear trajectories.
+
+In Fokkema et al. (2024), we found that when fitting GLMM trees to longitudinal trajectories, it is critical to adjust the parameter stability tests. By default, the tests assume that the partitioning variables are measured at the lowest level of observations; in most cases this would mean that they are time-varying. Power likely becomes inflated if the partitioning variables are measured at a higher (or time-constant) level such as trial (such as `Word` and `xt` in the current example) or respondent characteristics (such as `Lang` and `xs` in the current example).
+
+We can account for the measurement level of the partitioning variables using the `cluster` argument. However, only one level of clustering can be specified. Because we want to investigate the effect of variables that were measured at both trial (`Word`) and speaker (`Lang`) level, I specify the `Trial` indicator because it has finer resolution than `Lang`. 
+
+With longitudinal data, we may want to increase the minimum of observations per node, which by default is set at a minimum of 10. This may not work well for situations with time-intensive data such as in acoustic trajectories. A minimum node size of 10 could theoretically split up a single trial into multiple parts, which should likely be avoided. To avoid isolating individual (or parts of) trials, it is good practice to multiply the default minimum number of observations in a terminal node by the (average) number of observations in a trajectory. Wieling (2018) reports this average to be 78 for these data, so we set `minsize = 780`. This setting may often be inconsequential for the resulting tre (it is in the current example), but it may avoid overfitting (e.g., each trajectory ending up in its own node), especially when we fit more flexible spline-based models.  
+
+In line with the analyses of Wieling (2018), we estimate a random intercept with respect to subject (but add no random slope for `Word`, as here we aim to capture this effect with the tree structure instead):
+
+```{r,fig.width=5, fig.height=3, warning=FALSE,message=FALSE}
+lt <- lmertree(Pos ~ Time | (1|Speaker) | Word + Lang + xs + xt, 
+               data = dat, cluster = Trial, minsize = 780)
+plot(lt, which = "tree", fitted = "marginal", gp = gpar(cex = .6, lwd = 1.5))
+```
+
+Our results largely correspond with the result of Wieling (2018), who found a higher average value (reflecting a more anterior position) for "tenth" compared to "tent". We find the strongest difference in curves for the word being pronounced, the native language may have a too small effect to be picked up in our (mixed-effects) linear model tree. The noise variables were rightly ignored by the tree.
+
+Furthermore, the model indicates substantial random-intercept variance (e.g., when compared to the residual variance), reflecting systematic differences in tongue position between speakers:
+
+```{r}
+VarCorr(lt)
+```
+
+
+# Fitting trees for non-linear trajectories: Parametric spline trees
+
+The linear trajectories obviously do not capture the trajectory shapes well. We therefore incorporate parametric splines in the LMM trees. The most straightforward way to do this is through using function `splinetree` from package **`gamtree`**. It currently allows for specifying natural (using function `ns`) and B-splines (using function `bs`). The latter are often referred to as cubic splines and in accordance, the `bs` function sets up a cubic spline, by default. Similarly, `ns` sets up a natural cubic spline, which is a slightly more restricted version of a cubic spline. For readers unfamiliar with naturaral and B-splines, chapter 7 from James et al. (2013) provides an accessible introduction. 
+
+To apply the `ns` or `bs` functions, a user generally only needs to specify the degrees of freedom to be used by the spline. Unlike with penalized, or semi-parametric splines as fitted with package **`mgcv`**, it is best to keep the degrees of freedom of a parametric spline low, because there is no automatic smoothness selection. For many situations, splines of at most 6 degrees (but often less) suffice to adequately capture non-linearities in the data. One could start from a lower-df spline and increase the df if visual inspection suggests the fit is not flexible enough. In general, the higher the df, the higher the likelihood of overfitting or spurious findings, so high df values should be avoided, or results verified by replicating with a lower value for the df.  
+
+Function `splinetree` is basically a wrapper around functions `lmertree` and `glmertree`, that automatically sets up the spline basis so it can be used in partitioning, and so that the fitted trees can later be used for prediction. The only difference is that the function expects a spline specification using `ns` or `bs` before the first vertical bar of the model formula, e.g.: 
+
+```{r}
+st <- splinetree(Pos ~ ns(Time, df = 4) | (1|Speaker) | Word + Lang + xs + xt, 
+                 data = dat, cluster = Trial, minsize = 780)
+plot(st, which = "tree", gp = gpar(cex = .7, lwd = 1.5))
+VarCorr(st)
+```
+
+The results correspond with the results of Wieling (2018), who found an effect of native language in addition to an effect of word. With the word "tent", there is no difference picked up between native EN and NL speakers. With the word "tenth", this difference has been picked up. The noise variables were rightly ignored by the tree.
+
+
+
+
+# References
+
+James, G., Witten, D., Hastie, T., & Tibshirani, R. (2013). Moving Beyond Linearity (chapter 7). In: An Introduction to Statistical Learning. New York: Springer. Freely available from: https://www.statlearning.com/
+
+Fokkema, M., & Zeileis, A. (2024). Subgroup detection in linear growth curve models with generalized linear mixed model (GLMM) trees. *Behavior Research Methods, 56*(7), 6759-6780. https://doi.org/10.3758/s13428-024-02389-1
+
+Wieling, M. (2018). Analyzing dynamic phonetic data using generalized additive mixed modeling: A tutorial focusing on articulatory differences between L1 and L2 speakers of English. *Journal of Phonetics, 70*, 86-116. https://doi.org/10.1016/j.wocn.2018.03.002

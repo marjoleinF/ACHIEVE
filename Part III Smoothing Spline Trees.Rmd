@@ -1,0 +1,178 @@
+---
+title: "Part III: Trees for Smoothing Splines"
+author: "Marjolein Fokkema"
+output: pdf_document
+---
+
+
+# Context and challenges
+
+Smoothing or penalized splines are a powerful method for modeling trajectories. Although some statisticians argue that smoothing splines are not really necessary because "simple unpenalized regression splines work as well as penalized splines that use more parameters" (Chen & Harrell, 2019), others argue that with parametric (or unpenalized) splines, "choosing the optimal number and positions of knots is a complex task" (e.g., Eilers and Marx, 1996). Correct specification of the spline bases for parametric estimation may be challenging, and it may also be critical for accurate recovery of the tree structure. Much of the popularity of smoothing splines may be due to their relatively low dependence on (correct) user specification of the spline bases, which may also be beneficial for subgroup detection. A current challenge is, however, that smoothing splines have a heavy computational burden, which worsens if we want to perform subgroup detection. 
+
+To make it possible to partition based on smoothing spline models, package **`gamtree`** critically uses packages **`gamm4`** for the spline fitting, **`merDeriv`** (Wang et al., 2018, 2022) for obtaining the scores and **`partykit`** for the partitioning. It is a slow but feasible procedure, and our initial results indicate it is the only currently possible way obtain valid subgroup detection from smoothing-spline models.
+
+
+
+
+# Fitting a smoothing-spline or GAM tree
+
+Where `splinetree` (discussed in Part II) fits an unpenalized or parametric spline model, `gamtree` fits a smoothing spline model. Functionality is currently limited; only 1 smoothing spline term can currently be specified, and no random effects or global part of the model can be specified (this will be supported in future versions). In order to account for the nested data structure, the `cluster` argument can be employed to account for the correlated nature of the data. For those familiar with multilevel models, this resembles a GEE-type approach, as compared to a mixed-effects modeling approach.
+
+We use the same dataset from Wieling (2018) as in the previous example:
+
+```{r}
+load("full2.rda")
+summary(full)
+words <- c("tent","tenth")
+dat <- droplevels(full[full$Word %in% words,])
+``` 
+
+```{r, warning=FALSE, message=FALSE}
+library("gamtree")
+```
+
+We apply function `gamtree` to a subsample of the data in order to reduce computational load:  
+
+```{r,eval=FALSE}
+set.seed(42)
+train <- sample(nrow(dat), size = nrow(dat)/2) 
+test <- (1:nrow(dat))[-train]
+gt <- gamtree(Pos ~ s(Time) | Word + Lang + xt + xs, data = dat[train, ],
+              tree_ctrl = list(minsize = (78/2)*10, verbose = TRUE), cluster = Trial)
+```
+
+```{r,eval=FALSE,echo=FALSE}
+save(gt, file = "gamtree.rda")
+```
+
+Note that for function `gamtree`, unlike functions `(g)lmertree` and `splinetree`, there are 2 instead of 3 vertical bars in the model formula. There is no 'global' part of the model, there is only the node-specific smoothing splines. This is done to reduce the computational load, but it may change in future versions.
+
+Note that for function `gamtree`, unlike functions `(g)lmertree` and `splinetree`, arguments passed to the tree fitting method (such as `minsize`) must be supplied indirectly, through the `tree_ctrl` argument. See `?gamtree` for more information.
+
+The fraction of data used can be changed by replacing the value of `2` in the code above. Higher values will yield a smaller training sample, faster computation, but also lower power to detect splits. 
+
+I specified `verbose = TRUE`, so progress of the model-fitting procedure is printed to the command line, which is helpful with computationally intensive procedures:
+
+```{r,eval=FALSE}
+-- Node 1 ---------------------------------
+Number of observations: 6419
+
+Parameter instability tests:
+                  Word         Lang        xt        xs
+statistic 3.664566e+01 18.239390896 9.0737169 8.0189338
+p.value   2.187296e-07  0.001570277 0.8075415 0.9132161
+
+Best splitting variable: Word
+Perform split? yes
+Selected split: tent | tenth
+
+-- Node 2 ---------------------------------
+Number of observations: 3171
+
+Parameter instability tests:
+          Word     Lang       xt        xs
+statistic    0 7.429725 5.716734 7.4429399
+p.value     NA 0.167803 0.982616 0.8755934
+
+Best splitting variable: Lang
+Perform split? no
+
+-- Node 3 ---------------------------------
+Number of observations: 3248
+
+Parameter instability tests:
+          Word        Lang        xt        xs
+statistic    0 11.53103154 5.7293237 6.6883481
+p.value     NA  0.02727358 0.9830592 0.9395335
+
+Best splitting variable: Lang
+Perform split? yes
+Selected split: EN | NL
+
+-- Node 4 ---------------------------------
+Number of observations: 1895
+
+Parameter instability tests:
+          Word Lang        xt        xs
+statistic    0    0 6.6126884 4.0047402
+p.value     NA   NA 0.7569283 0.9822791
+
+Best splitting variable: xt
+Perform split? no
+
+-- Node 5 ---------------------------------
+Number of observations: 1353
+
+Parameter instability tests:
+          Word Lang        xt        xs
+statistic    0    0 2.2878959 5.7623263
+p.value     NA   NA 0.9992052 0.7693788
+
+Best splitting variable: xs
+Perform split? no
+```
+
+We see that the parameter stability tests for the noise variables are very well behaved. Significant $p$-values are only observed for the true predictors `Word` and `Lang`.
+
+If you could not repeat the analyses (e.g., because of computational load), you can download the fitted tree from the GitHub repository and load it into **`R`** as follows:
+
+```{r}
+load(file = "gamtree.rda")
+```
+
+
+
+We can plot the resulting tree, as well as the node-specific models. But beware that the confidence bands are overly optimistic, because they do *not* account for the searching of the tree structure!
+
+```{r, fig.width=5, fig.height=5}
+plot(gt, which = "tree", treeplot_ctrl = list(gp = gpar(cex = .7)))
+par(mfrow = c(2, 2))
+plot(gt, which = "terms")
+```
+
+
+
+# From exploration to confirmation: Sample splitting can be beneficial!
+
+Although reducing the number of training observations reduces the power to detect differences and subgroups, it brings a key advantage: The part of the data (test data) that has not been used for fitting the tree can be used to refit a GAM with the subgroup structure found by the tree. This (re)fitted GAM will provide valid (a.k.a. 'honest') model estimates and hypothesis tests (e.g., Athey & Imbens, 2015). The idea is to estimate the unknown subgroup structure (i.e., exploration) on one part of the data, and to test the significance of effects (i.e., confirmation) on another part of the data. 
+
+We can extract node memberships for new data using the `predict` method (by specifying `type = "response"`, we could obtain predicted values instead of predicted nodes):
+
+```{r, echo=FALSE}
+set.seed(42)
+train <- sample(nrow(dat), size = nrow(dat)/2) 
+test <- (1:nrow(dat))[-train]
+```
+
+```{r}
+test_dat <- dat[test, ]
+test_dat$nodes <- factor(predict(gt, newdata = dat[test, ], type = "node"))
+```
+
+For the latter part, familiar techniques such as those described by Wieling (2018) and plotting methods such as implemented in package **`itsadug`** can be used. We could use the original indicators `Word` and `Lang`, but we can also incorporate the newly derived subgroups in the `by` argument of function `s`:
+
+```{r, warning=FALSE, message=FALSE}
+library("mgcv")
+library("itsadug") ## for plot_smooth function
+test_m <- bam(Pos ~ nodes + s(Time, by=nodes) + s(Speaker, bs="re"), 
+              data = test_dat)
+summary(test_m)
+plot_smooth(test_m, view = "Time", plot_all = "nodes", rug = FALSE, 
+            rm.ranef = TRUE)
+```
+
+Although we used a different set of observations, and fitted the models as if we did not know the truly relevant variables in advance, we obtained very similar results and identical conclusions as Wieling (2018): Native English speakers pronounce "Tent" and "Tenth" with clear differences, while Native Dutch speakers do not show such a clear difference. We can easily distinguish Native English speakers from Native Dutch speakers by their pronounciation of "Tenth", but not by their pronounciation of "Tent". The noise predictors were not selected. While the current example featured only four partitioning variables for the sake of example, a much wider set of possibly relevant variables can be specified in practice. 
+
+
+
+# References
+
+Athey, S., & Imbens, G. W. (2015). Machine learning methods for estimating heterogeneous causal effects. *Proceedings of the National Academy of Sciences, 1050*(5), 1-26. https://doi.org/10.1073/pnas.1510489113
+
+Chen, Q., & Harrell Jr, F. E. (2019). Comment: Penalized spline of propensity methods for treatment comparison. *Journal of the American Statistical Association, 114*(525), 28-30. https://doi.org/10.1080/01621459.2018.1537915
+
+Eilers, P. H., & Marx, B. D. (1996). Flexible smoothing with B-splines and penalties. *Statistical Science, 11*(2), 89-121. https://doi.org/10.1214/ss/1038425655
+
+Wang, T., & Merkle, E. C. (2018). **`merDeriv`**: derivative computations for linear mixed effects models with application to robust standard errors. *Journal of Statistical Software, 87*, 1-16. https://doi.org/10.18637/jss.v087.c01
+
+Wang, T., Graves, B., Rosseel, Y., & Merkle, E. C. (2022). Computation and application of generalized linear mixed model derivatives using **`lme4`**. *Psychometrika, 87*(3), 1173-1193.
